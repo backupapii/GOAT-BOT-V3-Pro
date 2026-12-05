@@ -10,7 +10,17 @@ const BRANCH = "main";
 const API = "https://api.github.com/repos/" + REPO;
 const ROOT = path.resolve(__dirname, "../..");
 const SHA_FILE = path.join(ROOT, ".goat-upstream-sha");
-const KEEP_LOCAL = new Set(["config.json", "configCommands.json"]);
+const LAST_UPDATE_FILE = path.join(ROOT, ".goat-last-update.json");
+function formatBD(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "সময় পাওয়া যায়নি";
+  return new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Dhaka", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true }).format(date) + " (Bangladesh Time)";
+}
+function readLastUpdate() {
+  try { const saved = JSON.parse(fs.readFileSync(LAST_UPDATE_FILE, "utf8")); return saved && saved.at ? saved.at : null; }
+  catch (_) { return null; }
+}
+const KEEP_LOCAL = new Set(["config.json", "configCommands.json", ".goat-last-update.json", ".goat-upstream-sha"]);
 
 function git(args, options = {}) {
   return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120000, ...options }).trim();
@@ -36,8 +46,30 @@ function githubHeaders() {
   return headers;
 }
 async function latestInfo() {
-  const { data } = await axios.get(API + "/commits/" + BRANCH, { timeout: 20000, headers: githubHeaders() });
-  return data;
+  try {
+    const { data } = await axios.get(API + "/commits/" + BRANCH, {
+      timeout: 15000, headers: githubHeaders()
+    });
+    return data;
+  } catch (apiError) {
+    // Public Atom feed fallback avoids GitHub REST API rate-limit 403 responses.
+    const { data: feed } = await axios.get(
+      "https://github.com/" + REPO + "/commits/" + BRANCH + ".atom",
+      { timeout: 20000, headers: { "User-Agent": "GOAT-BOT-V3-Pro updater" } }
+    );
+    const block = (String(feed).match(/<entry>[\s\S]*?<\/entry>/i) || [])[0];
+    const shaMatch = block && block.match(/commit\/(\w{40})/);
+    if (!shaMatch) throw apiError;
+    const dateMatch = block.match(/<updated>([^<]+)<\/updated>/);
+    const titleMatch = block.match(/<title[^>]*>([\s\S]*?)<\/title>/);
+    return {
+      sha: shaMatch[1],
+      commit: {
+        committer: { date: dateMatch ? dateMatch[1] : new Date().toISOString() },
+        message: titleMatch ? titleMatch[1].replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">") : "Official upstream update"
+      }
+    };
+  }
 }
 async function getRemoteSHA(latest) {
   if (hasGit()) {
@@ -67,28 +99,38 @@ async function installViaGit(message, remoteSHA, configBackup, commandsBackup) {
   return true;
 }
 async function installViaGitHubAPI(message, remoteSHA) {
-  await message.reply("📥 Hosting-এ Git নেই—GitHub API fallback দিয়ে source files update করছি...");
-  const { data: tree } = await axios.get(API + "/git/trees/" + remoteSHA, {
-    params: { recursive: "1" }, timeout: 30000, headers: githubHeaders()
-  });
-  if (tree.truncated) throw new Error("Repository file list truncated হয়েছে; নিরাপদে update করা যাচ্ছে না।");
-  const files = (tree.tree || []).filter(x => x.type === "blob" && x.path &&
-    !x.path.startsWith(".git/") && !x.path.startsWith("node_modules/") &&
-    !KEEP_LOCAL.has(x.path) && !x.path.startsWith("scripts/cmds/cache/") &&
-    !x.path.startsWith("data/") && !x.path.startsWith("database/"));
-  let done = 0;
-  for (const file of files) {
-    const destination = path.resolve(ROOT, file.path);
-    if (!destination.startsWith(ROOT + path.sep)) continue;
-    const url = "https://raw.githubusercontent.com/" + REPO + "/" + remoteSHA + "/" +
-      file.path.split("/").map(encodeURIComponent).join("/");
-    const response = await axios.get(url, { responseType: "arraybuffer", timeout: 30000 });
-    await fs.ensureDir(path.dirname(destination));
-    await fs.writeFile(destination, Buffer.from(response.data));
-    done++;
+  await message.reply("📥 Hosting-এ Git নেই—GitHub public archive fallback দিয়ে source files update করছি...");
+  const os = require("os");
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "goat-update-"));
+  const archive = path.join(temp, "source.tar.gz");
+  const extracted = path.join(temp, "source");
+  try {
+    const response = await axios.get(
+      "https://codeload.github.com/" + REPO + "/tar.gz/" + remoteSHA,
+      { responseType: "arraybuffer", timeout: 120000, headers: { "User-Agent": "GOAT-BOT-V3-Pro updater" } }
+    );
+    await fs.ensureDir(extracted);
+    await fs.writeFile(archive, Buffer.from(response.data));
+    execFileSync("tar", ["-xzf", archive, "-C", extracted, "--strip-components=1"], {
+      timeout: 120000, stdio: "pipe"
+    });
+    const blocked = new Set(["node_modules", ".git", "data", "database"]);
+    await fs.copy(extracted, ROOT, {
+      overwrite: true,
+      filter: source => {
+        const rel = path.relative(extracted, source).split(path.sep);
+        if (rel[0] === ".." || rel.some(part => blocked.has(part))) return false;
+        const relative = rel.join("/");
+        if (KEEP_LOCAL.has(relative) || relative === ".goat-upstream-sha") return false;
+        if (relative.startsWith("scripts/cmds/cache/")) return false;
+        return true;
+      }
+    });
+    await fs.writeFile(SHA_FILE, remoteSHA + "\n", "utf8");
+    return "archive";
+  } finally {
+    await fs.remove(temp);
   }
-  await fs.writeFile(SHA_FILE, remoteSHA + "\n", "utf8");
-  return done;
 }
 async function installUpdate(message, remoteSHA) {
   const configPath = path.join(ROOT, "config.json");
@@ -113,7 +155,8 @@ async function installUpdate(message, remoteSHA) {
         await message.reply("⚠️ Source files update হয়েছে, কিন্তু hosting-এ npm executable পাওয়া যায়নি। Hosting dashboard থেকে redeploy/rebuild করো।");
       } else throw error;
     }
-    await message.reply("✅ Update source sync সফল! Bot restart হচ্ছে...");
+    await fs.writeJson(LAST_UPDATE_FILE, { at: new Date().toISOString(), commit: remoteSHA }, { spaces: 2 });
+    await message.reply("✅ Update complete!\n🕒 Last update: " + formatBD(readLastUpdate()) + "\n🔄 Bot এখন automatically restart নিচ্ছে...");
     setTimeout(() => process.exit(2), 1800);
   } catch (error) {
     if (configBackup) fs.writeFileSync(configPath, configBackup);
@@ -124,10 +167,10 @@ async function installUpdate(message, remoteSHA) {
 
 module.exports = {
   config: {
-    name: "update", aliases: ["upgrade", "botupdate"], version: "4.2", author: "SHAKIL",
+    name: "update", aliases: ["upgrade", "botupdate", "ckk", "checkupdate", "ckkupdate"], version: "4.3", author: "SHAKIL",
     countDown: 10, role: 0, category: "owner",
     shortDescription: { en: "Check and install latest official upstream updates" },
-    guide: { en: "{pn} — check updates; reply 'Update now' to install" }
+    guide: { en: "{pn} / -ckkupdate — check latest commit; reply 'Update now' to install" }
   },
   onStart: async function ({ message, event }) {
     if (!isMainOwner(event.senderID)) return message.reply("❌ শুধু Main Owner update check/install করতে পারবেন।");
@@ -136,17 +179,41 @@ module.exports = {
       const remoteSHA = await getRemoteSHA(latest);
       const localSHA = hasGit() ? (() => { try { return git(["rev-parse", "HEAD"]); } catch (_) { return ""; } })() :
         (fs.existsSync(SHA_FILE) ? fs.readFileSync(SHA_FILE, "utf8").trim() : "");
-      if (localSHA && localSHA === remoteSHA)
-        return message.reply("✅ Bot already latest version-এ আছে।\nCommit: " + remoteSHA.slice(0, 12));
+      const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+      const keyManager = require("../../system/APIKeys");
+      const activeAI = ["GEMINI", "OPENROUTER", "OPENAI", "GROQ"].filter(provider => keyManager.hasKey(provider));
+      const currentModels = [];
+      if (keyManager.hasKey("GEMINI")) currentModels.push("Gemini gemini-2.5-flash-lite / gemini-2.5-flash");
+      if (keyManager.hasKey("OPENROUTER")) currentModels.push("OpenRouter openai/gpt-4o-mini");
+      if (keyManager.hasKey("OPENAI")) currentModels.push("OpenAI gpt-4o-mini");
+      let alreadyCurrent = Boolean(localSHA && localSHA === remoteSHA);
+      if (hasGit()) {
+        try {
+          git(["fetch", "https://github.com/" + REPO + ".git", BRANCH]);
+          git(["merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"]);
+          alreadyCurrent = true;
+        } catch (_) { alreadyCurrent = false; }
+      }
+      const runtimeInfo = [
+        "🤖 Bot: GOAT BOT V3 Pro v" + (pkg.version || "unknown"),
+        "🟢 Node.js: " + process.version + " (required " + (pkg.engines?.node || "not specified") + ")",
+        "🧠 AI provider(s): " + (activeAI.length ? activeAI.join(", ") : "none detected"),
+        "🧩 AI model(s): " + (currentModels.length ? currentModels.join(" | ") : "not configured"),
+        "🖥️ Runtime: " + process.platform + " / " + process.arch,
+        "📦 Local commit: " + (localSHA ? localSHA.slice(0, 12) : "not recorded")
+      ].join("\n");
       const sent = await message.reply(
-        "🚀 OFFICIAL UPDATE AVAILABLE\n━━━━━━━━━━━━━━━━━━\n" +
-        "Latest commit: " + remoteSHA.slice(0, 12) + "\n" +
-        "Date: " + new Date(latest.commit.committer.date).toLocaleString() + "\n" +
-        "Changes: " + (latest.commit.message || "Repository update").split("\n")[0] + "\n\n" +
-        "তোমার config.json ও configCommands.json settings অক্ষত থাকবে। Git না থাকলেও GitHub API fallback ব্যবহার হবে।\n\n" +
-        "ইনস্টল করতে এই মেসেজে reply দিয়ে লিখো: Update now"
+        "📊 GOAT BOT SYSTEM INFO\n━━━━━━━━━━━━━━━━━━\n" + runtimeInfo +
+        "\n\n🚀 OFFICIAL UPDATE CHECK\n━━━━━━━━━━━━━━━━━━\n" +
+        "Latest GitHub commit: " + remoteSHA.slice(0, 12) + "\n" +
+        "Latest update date/time: " + formatBD(latest.commit.committer.date) + "\n" +
+        "Latest update: " + (latest.commit.message || "Repository update").split("\n")[0] + "\n" +
+        "Source: github.com/" + REPO + "\n" +
+        "Last update: " + (readLastUpdate() ? formatBD(readLastUpdate()) : "এই installation-এ এখনো update-time record নেই") + "\n\n" +
+        "তোমার config.json ও configCommands.json settings অক্ষত থাকবে। Git না থাকলে archive fallback ব্যবহার হবে।\n\n" +
+        (alreadyCurrent ? "✅ Latest update version: " + formatBD(latest.commit.committer.date) + "\n✅ No update available — তোমার bot latest commit-এ আছে।" : "🆕 UPDATE AVAILABLE!\nInstall করতে এই মেসেজে reply দিয়ে লিখো: Update now অথবা Upgrade")
       );
-      if (sent?.messageID) global.GoatBot.onReply.set(sent.messageID, {
+      if (!alreadyCurrent && sent?.messageID) global.GoatBot.onReply.set(sent.messageID, {
         name: "update", author: String(event.senderID), threadID: String(event.threadID), latestSHA: remoteSHA
       });
     } catch (error) {
@@ -156,8 +223,8 @@ module.exports = {
   onReply: async function ({ message, event, handleReply }) {
     if (!isMainOwner(event.senderID) || String(event.senderID) !== String(handleReply.author))
       return message.reply("❌ শুধু যে Main Owner update check করেছে, সে-ই install করতে পারবে।");
-    if (String(event.body || "").trim().toLowerCase() !== "update now")
-      return message.reply("Update বাতিল। Install করতে ঠিক 'Update now' লিখে reply দাও।");
+    if (!["update now", "upgrade"].includes(String(event.body || "").trim().toLowerCase()))
+      return message.reply("Update বাতিল। Install করতে reply দিয়ে 'Update now' অথবা 'Upgrade' লিখো।");
     try {
       const latest = await latestInfo();
       const remoteSHA = await getRemoteSHA(latest);
