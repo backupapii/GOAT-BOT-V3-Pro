@@ -100,6 +100,7 @@ module.exports = {
 		if (
 			args[0] == "load"
 			&& args.length == 2
+			&& !/^\d+$/.test(String(args[1] || ""))
 		) {
 			if (!args[1])
 				return message.reply(getLang("missingFileName"));
@@ -116,38 +117,65 @@ module.exports = {
 		}
 		else if (
 			(args[0] || "").toLowerCase() == "loadall"
-			|| (args[0] == "load" && args.length > 2)
+			|| (String(args[0] || "").toLowerCase() == "load" && args.length > 1)
 		) {
-			const fileNeedToLoad = args[0].toLowerCase() == "loadall" ?
-				fs.readdirSync(__dirname)
-					.filter(file =>
-						file.endsWith(".js") &&
-						!file.match(/(eg)\.js$/g) &&
-						(process.env.NODE_ENV == "development" ? true : !file.match(/(dev)\.js$/g)) &&
-						!configCommands.commandUnload?.includes(file)
-					)
-					.map(item => item = item.split(".")[0]) :
-				args.slice(1);
-			const arraySucces = [];
+			const isLoadAll = String(args[0] || "").toLowerCase() == "loadall";
+			const requestedCount = isLoadAll ? Infinity : Number(args[1]);
+			if (!isLoadAll && (!Number.isInteger(requestedCount) || requestedCount < 1 || requestedCount > 500))
+				return message.reply("⚠️ Usage: cmd load 100 (1–500) অথবা cmd loadAll");
+
+			const allFiles = fs.readdirSync(__dirname)
+				.filter(file =>
+					file.endsWith(".js") &&
+					file.toLowerCase() !== "cmd.js" &&
+					!/(eg|example)\.js$/i.test(file) &&
+					(process.env.NODE_ENV == "development" || !/dev\.js$/i.test(file)) &&
+					!configCommands.commandUnload?.includes(file)
+				)
+				.map(file => path.basename(file, ".js"))
+				.sort((a, b) => a.localeCompare(b));
+
+			const loadedFiles = new Set();
+			for (const item of (global.GoatBot.commandFilesPath || [])) {
+				if (item?.filePath)
+					loadedFiles.add(path.basename(item.filePath, ".js"));
+			}
+			for (const command of (global.GoatBot.commands || new Map()).values()) {
+				if (command?.location)
+					loadedFiles.add(path.basename(command.location, ".js"));
+			}
+
+			const pendingFiles = isLoadAll
+				? allFiles
+				: allFiles.filter(file => !loadedFiles.has(file)).slice(0, requestedCount);
+
+			if (!pendingFiles.length)
+				return message.reply("✅ সব command file ইতিমধ্যে load করা আছে।");
+
+			const arraySuccess = [];
 			const arrayFail = [];
-
-			for (const fileName of fileNeedToLoad) {
-				const infoLoad = loadScripts("cmds", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang);
-				if (infoLoad.status == "success")
-					arraySucces.push(fileName);
-				else
-					arrayFail.push(` ❗ ${fileName} => ${infoLoad.error.name}: ${infoLoad.error.message}`);
+			for (let index = 0; index < pendingFiles.length; index++) {
+				const fileName = pendingFiles[index];
+				try {
+					const infoLoad = loadScripts("cmds", fileName, log, configCommands, api, threadModel, userModel, dashBoardModel, globalModel, threadsData, usersData, dashBoardData, globalData, getLang);
+					if (infoLoad.status === "success")
+						arraySuccess.push(fileName);
+					else
+						arrayFail.push(fileName + " => " + (infoLoad.error?.name || "Error") + ": " + (infoLoad.error?.message || "Unknown load error"));
+				}
+				catch (error) {
+					arrayFail.push(fileName + " => " + (error?.name || "Error") + ": " + (error?.message || "Unknown load error"));
+					log.error("LOAD COMMAND", fileName + ": " + (error?.stack || error));
+				}
+				if ((index + 1) % 25 === 0 && index + 1 < pendingFiles.length)
+					await new Promise(resolve => setImmediate(resolve));
 			}
 
-			let msg = "";
-			if (arraySucces.length > 0)
-				msg += getLang("loadedSuccess", arraySucces.length);
-			if (arrayFail.length > 0) {
-				msg += (msg ? "\n" : "") + getLang("loadedFail", arrayFail.length, arrayFail.join("\n"));
-				msg += "\n" + getLang("openConsoleToSeeError");
-			}
-
-			message.reply(msg);
+			let msg = "📦 Load result: " + pendingFiles.length + " files checked\n✅ Success: " + arraySuccess.length + "\n❌ Failed: " + arrayFail.length;
+			if (arrayFail.length)
+				msg += "\n\n" + arrayFail.slice(0, 30).join("\n") +
+					(arrayFail.length > 30 ? "\n..." + (arrayFail.length - 30) + " more. Check Render logs." : "");
+			return message.reply(msg);
 		}
 		else if (args[0] == "unload") {
 			if (!args[1])
