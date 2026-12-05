@@ -14,7 +14,9 @@ const LAST_UPDATE_FILE = path.join(ROOT, ".goat-last-update.json");
 function formatBD(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "সময় পাওয়া যায়নি";
-  return new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Dhaka", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true }).format(date) + " (Bangladesh Time)";
+  const datePart = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Dhaka", day: "numeric", month: "short", year: "numeric" }).format(date);
+  const timePart = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Dhaka", hour: "numeric", minute: "2-digit", hour12: true }).format(date);
+  return datePart + ", " + timePart + " (Bangladesh Time)";
 }
 function readLastUpdate() {
   try { const saved = JSON.parse(fs.readFileSync(LAST_UPDATE_FILE, "utf8")); return saved && saved.at ? saved.at : null; }
@@ -180,12 +182,6 @@ module.exports = {
       const localSHA = hasGit() ? (() => { try { return git(["rev-parse", "HEAD"]); } catch (_) { return ""; } })() :
         (fs.existsSync(SHA_FILE) ? fs.readFileSync(SHA_FILE, "utf8").trim() : "");
       const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
-      const keyManager = require("../../system/APIKeys");
-      const activeAI = ["GEMINI", "OPENROUTER", "OPENAI", "GROQ"].filter(provider => keyManager.hasKey(provider));
-      const currentModels = [];
-      if (keyManager.hasKey("GEMINI")) currentModels.push("Gemini gemini-2.5-flash-lite / gemini-2.5-flash");
-      if (keyManager.hasKey("OPENROUTER")) currentModels.push("OpenRouter openai/gpt-4o-mini");
-      if (keyManager.hasKey("OPENAI")) currentModels.push("OpenAI gpt-4o-mini");
       let alreadyCurrent = Boolean(localSHA && localSHA === remoteSHA);
       if (hasGit()) {
         try {
@@ -196,32 +192,28 @@ module.exports = {
       }
       const runtimeInfo = [
         "🤖 Bot: GOAT BOT V3 Pro v" + (pkg.version || "unknown"),
-        "🟢 Node.js: " + process.version + " (required " + (pkg.engines?.node || "not specified") + ")",
-        "🧠 AI provider(s): " + (activeAI.length ? activeAI.join(", ") : "none detected"),
-        "🧩 AI model(s): " + (currentModels.length ? currentModels.join(" | ") : "not configured"),
-        "🖥️ Runtime: " + process.platform + " / " + process.arch,
-        "📦 Local commit: " + (localSHA ? localSHA.slice(0, 12) : "not recorded")
+        "🟢 Node.js: " + process.version,
+        "🖥️ Runtime: " + process.platform + " / " + process.arch
       ].join("\n");
       const sent = await message.reply(
-        "📊 GOAT BOT SYSTEM INFO\n━━━━━━━━━━━━━━━━━━\n" + runtimeInfo +
-        "\n\n🚀 OFFICIAL UPDATE CHECK\n━━━━━━━━━━━━━━━━━━\n" +
-        "Latest GitHub commit: " + remoteSHA.slice(0, 12) + "\n" +
-        "Latest update date/time: " + formatBD(latest.commit.committer.date) + "\n" +
-        "Latest update: " + (latest.commit.message || "Repository update").split("\n")[0] + "\n" +
-        "Source: github.com/" + REPO + "\n" +
-        "Last update: " + (readLastUpdate() ? formatBD(readLastUpdate()) : "এই installation-এ এখনো update-time record নেই") + "\n\n" +
-        "তোমার config.json ও configCommands.json settings অক্ষত থাকবে। Git না থাকলে archive fallback ব্যবহার হবে।\n\n" +
-        (alreadyCurrent ? "✅ Latest update version: " + formatBD(latest.commit.committer.date) + "\n✅ No update available — তোমার bot latest commit-এ আছে।" : "🆕 UPDATE AVAILABLE!\nInstall করতে এই মেসেজে reply দিয়ে লিখো: Update now অথবা Upgrade")
+        "📊 𝗚𝗢𝗔𝗧 𝗕𝗢𝗧 𝗦𝗬𝗦𝗧𝗘𝗠 𝗜𝗡𝗙𝗢\n━━━━━━━━━━━━━━━━━━\n" + runtimeInfo +
+        "\n\n🚀 𝗢𝗙𝗙𝗜𝗖𝗜𝗔𝗟 𝗨𝗣𝗗𝗔𝗧𝗘\n━━━━━━━━━━━━━━━━━━\n" +
+        "📦 Latest GitHub commit: " + remoteSHA.slice(0, 12) + "\n" +
+        "🕒 Latest update: " + formatBD(latest.commit.committer.date) + "\n\n" +
+        (alreadyCurrent
+          ? "✅ 𝗡𝗢 𝗨𝗣𝗗𝗔𝗧𝗘 𝗔𝗩𝗔𝗜𝗟𝗔𝗕𝗟𝗘 — Bot is up to date."
+          : "🆕 𝗨𝗣𝗗𝗔𝗧𝗘 𝗔𝗩𝗔𝗜𝗟𝗔𝗕𝗟𝗘!\nএই মেসেজে reply দিয়ে 𝗨𝗽𝗴𝗿𝗮𝗱𝗲 লিখো।")
       );
       if (!alreadyCurrent && sent?.messageID) global.GoatBot.onReply.set(sent.messageID, {
-        name: "update", author: String(event.senderID), threadID: String(event.threadID), latestSHA: remoteSHA
+        commandName: "update", author: String(event.senderID), threadID: String(event.threadID), latestSHA: remoteSHA
       });
     } catch (error) {
       return message.reply("❌ Update check failed: " + error.message);
     }
   },
-  onReply: async function ({ message, event, handleReply }) {
-    if (!isMainOwner(event.senderID) || String(event.senderID) !== String(handleReply.author))
+  onReply: async function ({ message, event, Reply }) {
+    const handleReply = Reply;
+    if (!handleReply || !isMainOwner(event.senderID) || String(event.senderID) !== String(handleReply.author))
       return message.reply("❌ শুধু যে Main Owner update check করেছে, সে-ই install করতে পারবে।");
     if (!["update now", "upgrade"].includes(String(event.body || "").trim().toLowerCase()))
       return message.reply("Update বাতিল। Install করতে reply দিয়ে 'Update now' অথবা 'Upgrade' লিখো।");
