@@ -1,6 +1,6 @@
 const fs = require("fs-extra");
 
-const MAIN_OWNER_UID = "61595978663077";
+const MAIN_OWNER_UID = "";
 
 const normalizeUID = value => String(value ?? "").trim();
 const uniqueUIDs = values => [...new Set((Array.isArray(values) ? values : []).map(normalizeUID).filter(uid => /^\d+$/.test(uid)))];
